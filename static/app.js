@@ -10,7 +10,12 @@ class SileroVAD {
 
     async load(modelUrl = 'static/silero_vad.onnx') {
         try {
+            console.log('正在加载 Silero VAD 模型:', modelUrl);
             this.session = await ort.InferenceSession.create(modelUrl);
+            
+            console.log('模型输入名称:', this.session.inputNames);
+            console.log('模型输出名称:', this.session.outputNames);
+            
             this.resetState();
             this.isLoaded = true;
             console.log('Silero VAD 模型加载成功');
@@ -32,29 +37,42 @@ class SileroVAD {
         }
 
         if (audioBuffer.length !== this.frameSize) {
-            console.warn(`音频帧大小不匹配: 期望 ${this.frameSize}, 实际 ${audioBuffer.length}`);
             return 0;
         }
 
-        const input = new ort.Tensor('float32', audioBuffer, [1, this.frameSize]);
-        const sr = new ort.Tensor('int64', BigInt64Array.from([BigInt(this.sampleRate)]), [1]);
-        const h = new ort.Tensor('float32', this.h, [2, 1, 64]);
-        const c = new ort.Tensor('float32', this.c, [2, 1, 64]);
+        try {
+            const input = new ort.Tensor('float32', audioBuffer, [1, this.frameSize]);
+            const sr = new ort.Tensor('int64', BigInt64Array.from([BigInt(this.sampleRate)]), [1]);
+            const h = new ort.Tensor('float32', this.h, [2, 1, 64]);
+            const c = new ort.Tensor('float32', this.c, [2, 1, 64]);
 
-        const feeds = {
-            'input': input,
-            'sr': sr,
-            'h': h,
-            'c': c
-        };
+            const inputName = this.session.inputNames[0] || 'input';
+            const srName = this.session.inputNames.find(n => n.toLowerCase().includes('sr') || n.toLowerCase().includes('sample')) || 'sr';
+            const hName = this.session.inputNames.find(n => n.toLowerCase().includes('h') || n.toLowerCase().includes('hidden')) || 'h';
+            const cName = this.session.inputNames.find(n => n.toLowerCase().includes('c') || n.toLowerCase().includes('cell')) || 'c';
 
-        const results = await this.session.run(feeds);
-        
-        this.h = results.hn.data;
-        this.c = results.cn.data;
-        
-        const output = results.output.data[0];
-        return output;
+            const feeds = {};
+            feeds[inputName] = input;
+            feeds[srName] = sr;
+            feeds[hName] = h;
+            feeds[cName] = c;
+
+            const results = await this.session.run(feeds);
+            
+            const hnName = this.session.outputNames.find(n => n.toLowerCase().includes('hn') || n.toLowerCase().includes('h')) || 'hn';
+            const cnName = this.session.outputNames.find(n => n.toLowerCase().includes('cn') || n.toLowerCase().includes('c')) || 'cn';
+            const outputName = this.session.outputNames.find(n => n.toLowerCase().includes('output') || n.toLowerCase().includes('prob')) || 'output';
+
+            if (results[hnName]) this.h = results[hnName].data;
+            if (results[cnName]) this.c = results[cnName].data;
+            
+            const output = results[outputName] ? results[outputName].data[0] : 0;
+            return output;
+            
+        } catch (error) {
+            console.error('VAD 推理错误:', error);
+            return 0;
+        }
     }
 }
 
@@ -68,19 +86,24 @@ class AudioStreamer {
         this.scriptProcessor = null;
         this.isRecording = false;
         this.isSpeaking = false;
-        this.speechThreshold = 0.5;
-        this.silenceThreshold = 0.15;
+        this.speechThreshold = 0.3;
+        this.silenceThreshold = 0.1;
         this.silenceFrames = 0;
-        this.maxSilenceFrames = 10;
+        this.maxSilenceFrames = 15;
         this.sessionId = null;
         this.wsUrl = 'ws://localhost:8000/ws';
         
         this.latencies = [];
         this.segmentCount = 0;
         
+        this.audioQueue = [];
+        this.isProcessingQueue = false;
+        this.maxQueueSize = 50;
+        
         this.onStateChange = null;
         this.onLatencyUpdate = null;
         this.onLog = null;
+        this.onVADConfidence = null;
     }
 
     async init() {
@@ -97,6 +120,7 @@ class AudioStreamer {
     }
 
     log(message, type = 'info') {
+        console.log(`[${type.toUpperCase()}] ${message}`);
         if (this.onLog) {
             this.onLog(message, type);
         }
@@ -298,13 +322,18 @@ class AudioStreamer {
             });
             this.log('麦克风权限已获取', 'success');
 
+            if (this.audioContext && this.audioContext.state === 'suspended') {
+                await this.audioContext.resume();
+            }
+
             this.audioContext = new (window.AudioContext || window.webkitAudioContext)({
                 sampleRate: 48000
             });
 
             const source = this.audioContext.createMediaStreamSource(this.mediaStream);
             
-            this.scriptProcessor = this.audioContext.createScriptProcessor(4096, 1, 1);
+            const bufferSize = 4096;
+            this.scriptProcessor = this.audioContext.createScriptProcessor(bufferSize, 1, 1);
             
             this.resampler = new AudioResampler(48000, 16000);
 
@@ -313,14 +342,22 @@ class AudioStreamer {
                 
                 const inputData = event.inputBuffer.getChannelData(0);
                 
+                let sum = 0;
+                for (let i = 0; i < inputData.length; i++) {
+                    sum += inputData[i] * inputData[i];
+                }
+                const rms = Math.sqrt(sum / inputData.length);
+                
                 const resampledData = this.resampler.resample(inputData);
                 
-                this.processAudioChunks(resampledData);
+                this.queueAudioChunks(resampledData);
             };
 
             source.connect(this.scriptProcessor);
             this.scriptProcessor.connect(this.audioContext.destination);
 
+            this.audioQueue = [];
+            this.isProcessingQueue = false;
             this.isRecording = true;
             this.latencies = [];
             this.segmentCount = 0;
@@ -329,35 +366,75 @@ class AudioStreamer {
             this.isSpeaking = false;
             this.updateState();
 
+            this.startProcessingQueue();
+
             this.sendMessage({
                 type: 'start'
             });
+
+            this.log('录音系统已启动，请开始说话...', 'info');
 
             return true;
 
         } catch (error) {
             this.log(`启动失败: ${error.message}`, 'error');
+            console.error(error);
             this.cleanup();
             return false;
         }
     }
 
-    async processAudioChunks(audioData) {
+    queueAudioChunks(audioData) {
         const frameSize = 512;
         
         for (let i = 0; i < audioData.length; i += frameSize) {
             const chunk = audioData.slice(i, i + frameSize);
             
-            if (chunk.length < frameSize) {
+            if (chunk.length === frameSize) {
+                if (this.audioQueue.length < this.maxQueueSize) {
+                    this.audioQueue.push(chunk);
+                }
+            } else {
                 const padded = new Float32Array(frameSize);
                 padded.set(chunk);
-                break;
+                if (this.audioQueue.length < this.maxQueueSize) {
+                    this.audioQueue.push(padded);
+                }
             }
-            
-            const confidence = await this.vad.process(chunk);
-            
-            this.handleVADResult(confidence, chunk);
         }
+    }
+
+    async startProcessingQueue() {
+        this.isProcessingQueue = true;
+        
+        const processLoop = async () => {
+            while (this.isProcessingQueue && this.isRecording) {
+                if (this.audioQueue.length > 0) {
+                    const chunk = this.audioQueue.shift();
+                    await this.processAudioChunk(chunk);
+                } else {
+                    await new Promise(resolve => setTimeout(resolve, 10));
+                }
+            }
+        };
+        
+        processLoop();
+    }
+
+    async processAudioChunk(audioChunk) {
+        let sum = 0;
+        for (let i = 0; i < audioChunk.length; i++) {
+            sum += audioChunk[i] * audioChunk[i];
+        }
+        const rms = Math.sqrt(sum / audioChunk.length);
+        
+        const confidence = await this.vad.process(audioChunk);
+        
+        if (this.onVADConfidence) {
+            this.onVADConfidence(confidence, rms);
+        }
+        
+        this.handleVADResult(confidence, audioChunk);
     }
 
     handleVADResult(confidence, audioChunk) {
@@ -366,6 +443,7 @@ class AudioStreamer {
             
             if (!this.isSpeaking) {
                 this.isSpeaking = true;
+                this.log(`检测到语音开始 (置信度: ${(confidence * 100).toFixed(1)}%)`, 'info');
                 this.updateState();
                 this.sendMessage({
                     type: 'speech_start'
@@ -382,6 +460,7 @@ class AudioStreamer {
             if (this.silenceFrames >= this.maxSilenceFrames) {
                 this.isSpeaking = false;
                 this.silenceFrames = 0;
+                this.log('检测到语音结束', 'info');
                 this.updateState();
                 this.sendMessage({
                     type: 'speech_end'
@@ -430,6 +509,8 @@ class AudioStreamer {
             return;
         }
 
+        this.isProcessingQueue = false;
+
         if (this.isSpeaking) {
             this.sendMessage({
                 type: 'speech_end'
@@ -442,6 +523,7 @@ class AudioStreamer {
         });
 
         this.isRecording = false;
+        this.audioQueue = [];
         this.updateState();
 
         this.cleanup();
@@ -572,6 +654,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         updateLatencyDisplay(stats);
     };
     
+    streamer.onVADConfidence = (confidence, rms) => {
+        console.log(`VAD置信度: ${(confidence * 100).toFixed(1)}%, 音频能量: ${rms.toFixed(4)}`);
+    };
+    
     try {
         loadingText.textContent = '正在初始化 Silero VAD 模型...';
         const initSuccess = await streamer.init();
@@ -580,6 +666,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             loadingOverlay.classList.add('hidden');
             startBtn.disabled = false;
             addLog('系统初始化完成，可以开始录音', 'success');
+            addLog('VAD阈值设置: 语音开始=30%, 语音结束=10%', 'info');
         } else {
             loadingText.textContent = 'VAD 模型加载失败，请刷新页面重试';
             addLog('VAD 模型加载失败', 'error');
@@ -587,11 +674,15 @@ document.addEventListener('DOMContentLoaded', async () => {
     } catch (error) {
         loadingText.textContent = '初始化失败: ' + error.message;
         addLog('初始化失败: ' + error.message, 'error');
+        console.error(error);
     }
     
     startBtn.addEventListener('click', async () => {
         startBtn.disabled = true;
-        await streamer.start();
+        const started = await streamer.start();
+        if (!started) {
+            startBtn.disabled = false;
+        }
     });
     
     stopBtn.addEventListener('click', () => {
