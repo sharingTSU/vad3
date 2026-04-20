@@ -6,22 +6,40 @@ class SileroVAD {
         this.h = new Float32Array(2 * 1 * 64);
         this.c = new Float32Array(2 * 1 * 64);
         this.isLoaded = false;
+        this.loadError = null;
     }
 
     async load(modelUrl = 'static/silero_vad.onnx') {
         try {
-            console.log('正在加载 Silero VAD 模型:', modelUrl);
+            console.log('========================================');
+            console.log('正在加载 Silero VAD 模型...');
+            console.log('模型URL:', modelUrl);
+            console.log('========================================');
+
+            if (typeof ort === 'undefined') {
+                throw new Error('ONNX Runtime 未加载，请检查 ort.min.js 是否正确引入');
+            }
+
+            console.log('ONNX Runtime 版本:', ort);
+
             this.session = await ort.InferenceSession.create(modelUrl);
             
+            console.log('✓ 模型加载成功!');
             console.log('模型输入名称:', this.session.inputNames);
             console.log('模型输出名称:', this.session.outputNames);
             
             this.resetState();
             this.isLoaded = true;
-            console.log('Silero VAD 模型加载成功');
+            this.loadError = null;
+            
+            console.log('Silero VAD 初始化完成');
+            console.log('========================================');
+            
             return true;
         } catch (error) {
-            console.error('Silero VAD 模型加载失败:', error);
+            console.error('✗ Silero VAD 模型加载失败:', error);
+            this.loadError = error.message;
+            this.isLoaded = false;
             return false;
         }
     }
@@ -29,14 +47,17 @@ class SileroVAD {
     resetState() {
         this.h = new Float32Array(2 * 1 * 64);
         this.c = new Float32Array(2 * 1 * 64);
+        console.log('VAD 状态已重置');
     }
 
     async process(audioBuffer) {
         if (!this.isLoaded) {
+            console.warn('VAD 未加载，跳过推理');
             return 0;
         }
 
         if (audioBuffer.length !== this.frameSize) {
+            console.warn(`音频帧大小不匹配: 期望 ${this.frameSize}, 实际 ${audioBuffer.length}`);
             return 0;
         }
 
@@ -100,22 +121,32 @@ class AudioStreamer {
         this.isProcessingQueue = false;
         this.maxQueueSize = 50;
         
+        this.audioCallbackCount = 0;
+        this.vadInferenceCount = 0;
+        
         this.onStateChange = null;
         this.onLatencyUpdate = null;
         this.onLog = null;
         this.onVADConfidence = null;
+        this.onDebug = null;
     }
 
     async init() {
         this.log('正在初始化 Silero VAD 模型...', 'info');
+        this.debug('开始 VAD 初始化');
+        
         const vadLoaded = await this.vad.load();
         
         if (!vadLoaded) {
             this.log('VAD 模型加载失败', 'error');
+            if (this.vad.loadError) {
+                this.log(`错误信息: ${this.vad.loadError}`, 'error');
+            }
             return false;
         }
         
         this.log('VAD 模型初始化完成', 'success');
+        this.debug('VAD 初始化成功');
         return true;
     }
 
@@ -123,6 +154,13 @@ class AudioStreamer {
         console.log(`[${type.toUpperCase()}] ${message}`);
         if (this.onLog) {
             this.onLog(message, type);
+        }
+    }
+
+    debug(message) {
+        console.log(`[DEBUG] ${message}`);
+        if (this.onDebug) {
+            this.onDebug(message);
         }
     }
 
@@ -141,11 +179,13 @@ class AudioStreamer {
     async connectWebSocket() {
         return new Promise((resolve, reject) => {
             this.log('正在连接 WebSocket...', 'info');
+            this.debug(`WebSocket URL: ${this.wsUrl}`);
             
             this.ws = new WebSocket(this.wsUrl);
             
             this.ws.onopen = () => {
                 this.log('WebSocket 连接成功', 'success');
+                this.debug('WebSocket onopen 触发');
             };
             
             this.ws.onmessage = async (event) => {
@@ -159,6 +199,7 @@ class AudioStreamer {
             
             this.ws.onclose = (event) => {
                 this.log(`WebSocket 连接关闭 (code: ${event.code})`, 'warn');
+                this.debug(`WebSocket 关闭, code=${event.code}, reason=${event.reason}`);
                 this.ws = null;
                 this.updateState();
                 
@@ -170,6 +211,7 @@ class AudioStreamer {
             
             this.ws.onerror = (error) => {
                 this.log('WebSocket 连接错误', 'error');
+                console.error('WebSocket 错误详情:', error);
                 reject(error);
             };
             
@@ -191,6 +233,7 @@ class AudioStreamer {
 
     handleMessage(message) {
         const type = message.type;
+        this.debug(`收到 WebSocket 消息: type=${type}`);
         
         switch (type) {
             case 'connected':
@@ -308,9 +351,19 @@ class AudioStreamer {
             return false;
         }
 
+        this.debug('=== 开始录音流程 ===');
+
+        if (!this.vad.isLoaded) {
+            this.log('错误: VAD 模型未加载，无法开始录音', 'error');
+            this.log('请确保 static/silero_vad.onnx 文件存在', 'error');
+            return false;
+        }
+
         try {
+            this.debug('步骤1: 连接 WebSocket');
             await this.connectWebSocket();
             
+            this.debug('步骤2: 请求麦克风权限');
             this.log('请求麦克风权限...', 'info');
             this.mediaStream = await navigator.mediaDevices.getUserMedia({
                 audio: {
@@ -321,7 +374,9 @@ class AudioStreamer {
                 }
             });
             this.log('麦克风权限已获取', 'success');
+            this.debug('麦克风权限获取成功');
 
+            this.debug('步骤3: 创建 AudioContext');
             if (this.audioContext && this.audioContext.state === 'suspended') {
                 await this.audioContext.resume();
             }
@@ -329,15 +384,28 @@ class AudioStreamer {
             this.audioContext = new (window.AudioContext || window.webkitAudioContext)({
                 sampleRate: 48000
             });
+            this.debug(`AudioContext 创建成功, sampleRate=${this.audioContext.sampleRate}`);
 
             const source = this.audioContext.createMediaStreamSource(this.mediaStream);
             
             const bufferSize = 4096;
             this.scriptProcessor = this.audioContext.createScriptProcessor(bufferSize, 1, 1);
+            this.debug(`ScriptProcessor 创建成功, bufferSize=${bufferSize}`);
             
             this.resampler = new AudioResampler(48000, 16000);
+            this.debug('重采样器创建成功');
 
+            this.audioCallbackCount = 0;
+            this.vadInferenceCount = 0;
+            
+            this.debug('步骤4: 设置音频回调');
             this.scriptProcessor.onaudioprocess = (event) => {
+                this.audioCallbackCount++;
+                
+                if (this.audioCallbackCount % 50 === 1) {
+                    this.debug(`音频回调触发 #${this.audioCallbackCount}`);
+                }
+                
                 if (!this.isRecording) return;
                 
                 const inputData = event.inputBuffer.getChannelData(0);
@@ -348,13 +416,23 @@ class AudioStreamer {
                 }
                 const rms = Math.sqrt(sum / inputData.length);
                 
+                if (this.audioCallbackCount % 50 === 1) {
+                    this.debug(`音频能量 RMS: ${rms.toFixed(6)}`);
+                }
+                
                 const resampledData = this.resampler.resample(inputData);
+                
+                if (this.audioCallbackCount % 50 === 1) {
+                    this.debug(`重采样后数据长度: ${resampledData.length}`);
+                }
                 
                 this.queueAudioChunks(resampledData);
             };
 
+            this.debug('步骤5: 连接音频节点');
             source.connect(this.scriptProcessor);
             this.scriptProcessor.connect(this.audioContext.destination);
+            this.debug('音频节点连接完成');
 
             this.audioQueue = [];
             this.isProcessingQueue = false;
@@ -366,19 +444,27 @@ class AudioStreamer {
             this.isSpeaking = false;
             this.updateState();
 
+            this.debug('步骤6: 启动队列处理');
             this.startProcessingQueue();
 
+            this.debug('步骤7: 发送 start 消息');
             this.sendMessage({
                 type: 'start'
             });
 
             this.log('录音系统已启动，请开始说话...', 'info');
+            this.log('调试信息:', 'info');
+            this.log(`  - VAD 已加载: ${this.vad.isLoaded}`, 'info');
+            this.log(`  - 语音开始阈值: ${this.speechThreshold * 100}%`, 'info');
+            this.log(`  - 语音结束阈值: ${this.silenceThreshold * 100}%`, 'info');
+            this.log('请对着麦克风说话，观察控制台输出...', 'info');
 
             return true;
 
         } catch (error) {
             this.log(`启动失败: ${error.message}`, 'error');
-            console.error(error);
+            console.error('启动错误详情:', error);
+            this.debug(`启动错误: ${error.message}`);
             this.cleanup();
             return false;
         }
@@ -393,6 +479,8 @@ class AudioStreamer {
             if (chunk.length === frameSize) {
                 if (this.audioQueue.length < this.maxQueueSize) {
                     this.audioQueue.push(chunk);
+                } else {
+                    this.debug('警告: 音频队列已满，丢弃帧');
                 }
             } else {
                 const padded = new Float32Array(frameSize);
@@ -406,6 +494,7 @@ class AudioStreamer {
 
     async startProcessingQueue() {
         this.isProcessingQueue = true;
+        this.debug('队列处理循环启动');
         
         const processLoop = async () => {
             while (this.isProcessingQueue && this.isRecording) {
@@ -416,6 +505,7 @@ class AudioStreamer {
                     await new Promise(resolve => setTimeout(resolve, 10));
                 }
             }
+            this.debug('队列处理循环结束');
         };
         
         processLoop();
@@ -428,7 +518,17 @@ class AudioStreamer {
         }
         const rms = Math.sqrt(sum / audioChunk.length);
         
+        this.vadInferenceCount++;
+        
+        if (this.vadInferenceCount % 50 === 1) {
+            this.debug(`VAD 推理 #${this.vadInferenceCount}, RMS=${rms.toFixed(6)}`);
+        }
+        
         const confidence = await this.vad.process(audioChunk);
+        
+        if (this.vadInferenceCount % 50 === 1 || confidence > 0.1) {
+            this.debug(`VAD 置信度: ${(confidence * 100).toFixed(1)}%, RMS: ${rms.toFixed(6)}`);
+        }
         
         if (this.onVADConfidence) {
             this.onVADConfidence(confidence, rms);
@@ -509,6 +609,7 @@ class AudioStreamer {
             return;
         }
 
+        this.debug('=== 停止录音流程 ===');
         this.isProcessingQueue = false;
 
         if (this.isSpeaking) {
@@ -527,6 +628,7 @@ class AudioStreamer {
         this.updateState();
 
         this.cleanup();
+        this.debug('录音已停止');
     }
 
     cleanup() {
@@ -633,6 +735,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     
     streamer.onLog = addLog;
     
+    streamer.onDebug = (message) => {
+        console.log('[DEBUG]', message);
+    };
+    
     streamer.onStateChange = (state) => {
         updateIndicator(connectionIndicator, state.connected);
         connectionStatus.textContent = state.connected ? '已连接' : '未连接';
@@ -655,10 +761,23 @@ document.addEventListener('DOMContentLoaded', async () => {
     };
     
     streamer.onVADConfidence = (confidence, rms) => {
-        console.log(`VAD置信度: ${(confidence * 100).toFixed(1)}%, 音频能量: ${rms.toFixed(4)}`);
+        console.log(`[VAD] 置信度: ${(confidence * 100).toFixed(1)}%, 音频能量: ${rms.toFixed(6)}`);
     };
     
+    console.log('========================================');
+    console.log('VAD 音频流录制系统');
+    console.log('========================================');
+    
     try {
+        console.log('检查 ONNX Runtime...');
+        if (typeof ort === 'undefined') {
+            console.error('错误: ONNX Runtime (ort) 未定义');
+            loadingText.textContent = '错误: ONNX Runtime 未加载';
+            addLog('错误: ONNX Runtime 未加载', 'error');
+        } else {
+            console.log('ONNX Runtime 已加载');
+        }
+        
         loadingText.textContent = '正在初始化 Silero VAD 模型...';
         const initSuccess = await streamer.init();
         
@@ -666,10 +785,14 @@ document.addEventListener('DOMContentLoaded', async () => {
             loadingOverlay.classList.add('hidden');
             startBtn.disabled = false;
             addLog('系统初始化完成，可以开始录音', 'success');
-            addLog('VAD阈值设置: 语音开始=30%, 语音结束=10%', 'info');
+            addLog(`VAD阈值设置: 语音开始=${streamer.speechThreshold * 100}%, 语音结束=${streamer.silenceThreshold * 100}%`, 'info');
+            addLog('请确保 static/silero_vad.onnx 模型文件存在', 'info');
         } else {
-            loadingText.textContent = 'VAD 模型加载失败，请刷新页面重试';
+            loadingText.textContent = 'VAD 模型加载失败，请检查模型文件';
             addLog('VAD 模型加载失败', 'error');
+            addLog('请确保 static/silero_vad.onnx 文件存在', 'error');
+            addLog('运行 python download_model.py 下载模型', 'error');
+            startBtn.disabled = false;
         }
     } catch (error) {
         loadingText.textContent = '初始化失败: ' + error.message;
