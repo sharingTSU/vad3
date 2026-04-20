@@ -20,7 +20,7 @@ class SileroVAD {
                 throw new Error('ONNX Runtime 未加载，请检查 ort.min.js 是否正确引入');
             }
 
-            console.log('ONNX Runtime 版本:', ort);
+            console.log('ONNX Runtime 已加载');
 
             this.session = await ort.InferenceSession.create(modelUrl);
             
@@ -57,7 +57,6 @@ class SileroVAD {
         }
 
         if (audioBuffer.length !== this.frameSize) {
-            console.warn(`音频帧大小不匹配: 期望 ${this.frameSize}, 实际 ${audioBuffer.length}`);
             return 0;
         }
 
@@ -104,13 +103,14 @@ class AudioStreamer {
         this.ws = null;
         this.audioContext = null;
         this.mediaStream = null;
-        this.scriptProcessor = null;
+        this.source = null;
+        this.processor = null;
         this.isRecording = false;
         this.isSpeaking = false;
-        this.speechThreshold = 0.3;
-        this.silenceThreshold = 0.1;
+        this.speechThreshold = 0.25;
+        this.silenceThreshold = 0.08;
         this.silenceFrames = 0;
-        this.maxSilenceFrames = 15;
+        this.maxSilenceFrames = 20;
         this.sessionId = null;
         this.wsUrl = 'ws://localhost:8000/ws';
         
@@ -119,7 +119,7 @@ class AudioStreamer {
         
         this.audioQueue = [];
         this.isProcessingQueue = false;
-        this.maxQueueSize = 50;
+        this.maxQueueSize = 100;
         
         this.audioCallbackCount = 0;
         this.vadInferenceCount = 0;
@@ -376,20 +376,37 @@ class AudioStreamer {
             this.log('麦克风权限已获取', 'success');
             this.debug('麦克风权限获取成功');
 
-            this.debug('步骤3: 创建 AudioContext');
-            if (this.audioContext && this.audioContext.state === 'suspended') {
+            this.debug('步骤3: 创建/恢复 AudioContext');
+            
+            if (this.audioContext) {
+                if (this.audioContext.state === 'suspended') {
+                    this.debug('AudioContext 处于 suspended 状态，尝试恢复...');
+                    await this.audioContext.resume();
+                }
+                if (this.audioContext.state === 'closed') {
+                    this.audioContext = null;
+                }
+            }
+            
+            if (!this.audioContext) {
+                this.audioContext = new (window.AudioContext || window.webkitAudioContext)({
+                    sampleRate: 48000
+                });
+            }
+            
+            if (this.audioContext.state === 'suspended') {
+                this.debug('AudioContext 仍然 suspended，尝试用户交互后恢复...');
                 await this.audioContext.resume();
             }
-
-            this.audioContext = new (window.AudioContext || window.webkitAudioContext)({
-                sampleRate: 48000
-            });
-            this.debug(`AudioContext 创建成功, sampleRate=${this.audioContext.sampleRate}`);
-
-            const source = this.audioContext.createMediaStreamSource(this.mediaStream);
             
-            const bufferSize = 4096;
-            this.scriptProcessor = this.audioContext.createScriptProcessor(bufferSize, 1, 1);
+            this.debug(`AudioContext 状态: ${this.audioContext.state}, sampleRate=${this.audioContext.sampleRate}`);
+
+            this.debug('步骤4: 创建音频节点');
+            this.source = this.audioContext.createMediaStreamSource(this.mediaStream);
+            this.debug(`MediaStreamSource 创建成功`);
+            
+            const bufferSize = 2048;
+            this.processor = this.audioContext.createScriptProcessor(bufferSize, 1, 1);
             this.debug(`ScriptProcessor 创建成功, bufferSize=${bufferSize}`);
             
             this.resampler = new AudioResampler(48000, 16000);
@@ -398,15 +415,20 @@ class AudioStreamer {
             this.audioCallbackCount = 0;
             this.vadInferenceCount = 0;
             
-            this.debug('步骤4: 设置音频回调');
-            this.scriptProcessor.onaudioprocess = (event) => {
-                this.audioCallbackCount++;
+            this.debug('步骤5: 设置音频回调');
+            
+            const self = this;
+            this.processor.onaudioprocess = function(event) {
+                self.audioCallbackCount++;
                 
-                if (this.audioCallbackCount % 50 === 1) {
-                    this.debug(`音频回调触发 #${this.audioCallbackCount}`);
+                if (self.audioCallbackCount % 50 === 1) {
+                    self.debug(`音频回调触发 #${self.audioCallbackCount}`);
                 }
                 
-                if (!this.isRecording) return;
+                if (!self.isRecording) {
+                    self.debug('录音未激活，跳过处理');
+                    return;
+                }
                 
                 const inputData = event.inputBuffer.getChannelData(0);
                 
@@ -416,23 +438,29 @@ class AudioStreamer {
                 }
                 const rms = Math.sqrt(sum / inputData.length);
                 
-                if (this.audioCallbackCount % 50 === 1) {
-                    this.debug(`音频能量 RMS: ${rms.toFixed(6)}`);
+                if (self.audioCallbackCount % 50 === 1) {
+                    self.debug(`音频能量 RMS: ${rms.toFixed(6)}`);
                 }
                 
-                const resampledData = this.resampler.resample(inputData);
-                
-                if (this.audioCallbackCount % 50 === 1) {
-                    this.debug(`重采样后数据长度: ${resampledData.length}`);
+                if (rms === 0 && self.audioCallbackCount % 50 === 1) {
+                    self.debug('警告: 音频能量为 0，可能麦克风没有输入');
                 }
                 
-                this.queueAudioChunks(resampledData);
+                const resampledData = self.resampler.resample(inputData);
+                
+                if (self.audioCallbackCount % 50 === 1) {
+                    self.debug(`重采样后数据长度: ${resampledData.length}`);
+                }
+                
+                self.queueAudioChunks(resampledData);
             };
 
-            this.debug('步骤5: 连接音频节点');
-            source.connect(this.scriptProcessor);
-            this.scriptProcessor.connect(this.audioContext.destination);
+            this.debug('步骤6: 连接音频节点');
+            this.source.connect(this.processor);
+            this.processor.connect(this.audioContext.destination);
             this.debug('音频节点连接完成');
+            this.debug(`source.connected=${this.source.numberOfOutputs > 0}`);
+            this.debug(`processor.connected=${this.processor.numberOfInputs > 0}`);
 
             this.audioQueue = [];
             this.isProcessingQueue = false;
@@ -444,10 +472,10 @@ class AudioStreamer {
             this.isSpeaking = false;
             this.updateState();
 
-            this.debug('步骤6: 启动队列处理');
+            this.debug('步骤7: 启动队列处理');
             this.startProcessingQueue();
 
-            this.debug('步骤7: 发送 start 消息');
+            this.debug('步骤8: 发送 start 消息');
             this.sendMessage({
                 type: 'start'
             });
@@ -457,7 +485,13 @@ class AudioStreamer {
             this.log(`  - VAD 已加载: ${this.vad.isLoaded}`, 'info');
             this.log(`  - 语音开始阈值: ${this.speechThreshold * 100}%`, 'info');
             this.log(`  - 语音结束阈值: ${this.silenceThreshold * 100}%`, 'info');
+            this.log(`  - AudioContext 状态: ${this.audioContext.state}`, 'info');
+            this.log(`  - AudioContext 采样率: ${this.audioContext.sampleRate}`, 'info');
             this.log('请对着麦克风说话，观察控制台输出...', 'info');
+            this.log('=== 重要 ===', 'warn');
+            this.log('请打开浏览器开发者工具 (F12) → Console 标签', 'warn');
+            this.log('观察是否有 [DEBUG] 音频回调触发 的日志', 'warn');
+            this.log('=============', 'warn');
 
             return true;
 
@@ -480,7 +514,9 @@ class AudioStreamer {
                 if (this.audioQueue.length < this.maxQueueSize) {
                     this.audioQueue.push(chunk);
                 } else {
-                    this.debug('警告: 音频队列已满，丢弃帧');
+                    if (this.audioQueue.length % 50 === 0) {
+                        this.debug('警告: 音频队列已满，丢弃帧');
+                    }
                 }
             } else {
                 const padded = new Float32Array(frameSize);
@@ -493,19 +529,26 @@ class AudioStreamer {
     }
 
     async startProcessingQueue() {
+        if (this.isProcessingQueue) {
+            this.debug('队列处理已在运行中');
+            return;
+        }
+        
         this.isProcessingQueue = true;
         this.debug('队列处理循环启动');
         
+        const self = this;
+        
         const processLoop = async () => {
-            while (this.isProcessingQueue && this.isRecording) {
-                if (this.audioQueue.length > 0) {
-                    const chunk = this.audioQueue.shift();
-                    await this.processAudioChunk(chunk);
+            while (self.isProcessingQueue && self.isRecording) {
+                if (self.audioQueue.length > 0) {
+                    const chunk = self.audioQueue.shift();
+                    await self.processAudioChunk(chunk);
                 } else {
-                    await new Promise(resolve => setTimeout(resolve, 10));
+                    await new Promise(resolve => setTimeout(resolve, 5));
                 }
             }
-            this.debug('队列处理循环结束');
+            self.debug('队列处理循环结束');
         };
         
         processLoop();
@@ -632,9 +675,14 @@ class AudioStreamer {
     }
 
     cleanup() {
-        if (this.scriptProcessor) {
-            this.scriptProcessor.disconnect();
-            this.scriptProcessor = null;
+        if (this.processor) {
+            this.processor.disconnect();
+            this.processor = null;
+        }
+        
+        if (this.source) {
+            this.source.disconnect();
+            this.source = null;
         }
         
         if (this.mediaStream) {
@@ -767,6 +815,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     console.log('========================================');
     console.log('VAD 音频流录制系统');
     console.log('========================================');
+    console.log('请打开浏览器开发者工具 (F12) → Console 标签观察调试信息');
+    console.log('========================================');
     
     try {
         console.log('检查 ONNX Runtime...');
@@ -786,7 +836,11 @@ document.addEventListener('DOMContentLoaded', async () => {
             startBtn.disabled = false;
             addLog('系统初始化完成，可以开始录音', 'success');
             addLog(`VAD阈值设置: 语音开始=${streamer.speechThreshold * 100}%, 语音结束=${streamer.silenceThreshold * 100}%`, 'info');
-            addLog('请确保 static/silero_vad.onnx 模型文件存在', 'info');
+            addLog('=== 重要 ===', 'warn');
+            addLog('请打开浏览器开发者工具 (F12) → Console 标签', 'warn');
+            addLog('观察是否有 [DEBUG] 音频回调触发 的日志', 'warn');
+            addLog('如果没有看到调试日志，说明音频回调没有被触发', 'warn');
+            addLog('=============', 'warn');
         } else {
             loadingText.textContent = 'VAD 模型加载失败，请检查模型文件';
             addLog('VAD 模型加载失败', 'error');
@@ -801,6 +855,18 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     
     startBtn.addEventListener('click', async () => {
+        console.log('=== 用户点击开始按钮 ===');
+        
+        if (streamer.audioContext && streamer.audioContext.state === 'suspended') {
+            console.log('尝试恢复 AudioContext...');
+            try {
+                await streamer.audioContext.resume();
+                console.log('AudioContext 已恢复');
+            } catch (e) {
+                console.error('恢复 AudioContext 失败:', e);
+            }
+        }
+        
         startBtn.disabled = true;
         const started = await streamer.start();
         if (!started) {
@@ -809,6 +875,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
     
     stopBtn.addEventListener('click', () => {
+        console.log('=== 用户点击停止按钮 ===');
         stopBtn.disabled = true;
         streamer.stop();
     });
