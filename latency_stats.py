@@ -1,67 +1,94 @@
-import struct
-import wave
+import statistics
+import csv
 import io
-from typing import Optional, List
+from typing import List, Dict, Any, Optional
 
 
-class AudioRecorder:
-    def __init__(self, sample_rate: int = 16000, channels: int = 1, sample_width: int = 2):
-        self.sample_rate = sample_rate
-        self.channels = channels
-        self.sample_width = sample_width
-        self._current_buffer: List[bytes] = []
-        self._is_recording: bool = False
+class LatencyStats:
+    def __init__(self):
+        self.latencies: List[float] = []
+        self.timestamps: List[float] = []
     
-    def start_segment(self):
-        self._current_buffer = []
-        self._is_recording = True
+    def add_latency(self, latency_ms: float, timestamp_ms: Optional[float] = None):
+        self.latencies.append(latency_ms)
+        if timestamp_ms is None:
+            import time
+            timestamp_ms = time.time() * 1000
+        self.timestamps.append(timestamp_ms)
     
-    def add_audio_data(self, audio_data: bytes):
-        if self._is_recording:
-            self._current_buffer.append(audio_data)
+    def get_count(self) -> int:
+        return len(self.latencies)
     
-    def end_segment(self) -> Optional[bytes]:
-        if not self._is_recording:
-            return None
-        
-        self._is_recording = False
-        
-        if not self._current_buffer:
-            return None
-        
-        combined_data = b''.join(self._current_buffer)
-        
-        wav_buffer = io.BytesIO()
-        
-        with wave.open(wav_buffer, 'wb') as wav_file:
-            wav_file.setnchannels(self.channels)
-            wav_file.setsampwidth(self.sample_width)
-            wav_file.setframerate(self.sample_rate)
-            wav_file.writeframes(combined_data)
-        
-        wav_buffer.seek(0)
-        return wav_buffer.read()
+    def get_mean(self) -> float:
+        if not self.latencies:
+            return 0.0
+        return statistics.mean(self.latencies)
     
-    @staticmethod
-    def convert_float32_to_int16(audio_data: bytes) -> bytes:
-        float_array = struct.unpack(f'{len(audio_data) // 4}f', audio_data)
-        int16_array = []
-        for sample in float_array:
-            clipped = max(-1.0, min(1.0, sample))
-            int16_sample = int(clipped * 32767)
-            int16_array.append(int16_sample)
-        return struct.pack(f'{len(int16_array)}h', *int16_array)
+    def get_std(self) -> float:
+        if len(self.latencies) < 2:
+            return 0.0
+        return statistics.stdev(self.latencies)
     
-    @staticmethod
-    def pcm_to_wav(pcm_data: bytes, sample_rate: int = 16000, 
-                    channels: int = 1, sample_width: int = 2) -> bytes:
-        wav_buffer = io.BytesIO()
+    def get_min(self) -> float:
+        if not self.latencies:
+            return 0.0
+        return min(self.latencies)
+    
+    def get_max(self) -> float:
+        if not self.latencies:
+            return 0.0
+        return max(self.latencies)
+    
+    def get_percentile(self, percentile: float) -> float:
+        if not self.latencies:
+            return 0.0
         
-        with wave.open(wav_buffer, 'wb') as wav_file:
-            wav_file.setnchannels(channels)
-            wav_file.setsampwidth(sample_width)
-            wav_file.setframerate(sample_rate)
-            wav_file.writeframes(pcm_data)
+        sorted_latencies = sorted(self.latencies)
+        index = (len(sorted_latencies) - 1) * percentile
+        lower = int(index)
+        upper = lower + 1
+        weight = index - lower
         
-        wav_buffer.seek(0)
-        return wav_buffer.read()
+        if lower >= len(sorted_latencies) - 1:
+            return sorted_latencies[-1]
+        
+        if upper >= len(sorted_latencies):
+            return sorted_latencies[lower]
+        
+        return sorted_latencies[lower] * (1 - weight) + sorted_latencies[upper] * weight
+    
+    def get_p50(self) -> float:
+        return self.get_percentile(0.5)
+    
+    def get_p95(self) -> float:
+        return self.get_percentile(0.95)
+    
+    def get_p99(self) -> float:
+        return self.get_percentile(0.99)
+    
+    def get_all_statistics(self) -> Dict[str, Any]:
+        return {
+            "count": self.get_count(),
+            "mean": self.get_mean(),
+            "std": self.get_std(),
+            "min": self.get_min(),
+            "max": self.get_max(),
+            "p50": self.get_p50(),
+            "p95": self.get_p95(),
+            "p99": self.get_p99()
+        }
+    
+    def export_latency_data(self) -> str:
+        output = io.StringIO()
+        writer = csv.writer(output)
+        
+        writer.writerow(["index", "timestamp_ms", "latency_ms"])
+        
+        for i, (ts, latency) in enumerate(zip(self.timestamps, self.latencies)):
+            writer.writerow([i, ts, latency])
+        
+        return output.getvalue()
+    
+    def clear(self):
+        self.latencies = []
+        self.timestamps = []
